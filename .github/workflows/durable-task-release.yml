@@ -1,0 +1,66 @@
+name: Release Durable Task
+
+on:
+  pull_request:
+    paths: ["server/**", ".github/workflows/durable-task-release.yml"]
+  push:
+    tags: ["durable-task-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin }
+          - { runner: macos-15, target: aarch64-apple-darwin }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+    runs-on: ${{ matrix.runner }}
+    env:
+      TARGET: ${{ matrix.target }}
+      BINARY: durable-task-language-server
+    steps:
+      - uses: actions/checkout@v4
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y musl-tools
+      - name: Build and test
+        shell: bash
+        run: |
+          rustup target add "$TARGET"
+          cargo test --locked --manifest-path server/Cargo.toml --target "$TARGET"
+          cargo build --locked --release --manifest-path server/Cargo.toml --target "$TARGET"
+      - name: Archive Unix executable
+        if: runner.os != 'Windows'
+        shell: bash
+        run: tar -czf "$BINARY-$TARGET.tar.gz" -C "server/target/$TARGET/release" "$BINARY"
+      - name: Archive Windows executable
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -LiteralPath "server/target/$env:TARGET/release/$env:BINARY.exe" -DestinationPath "$env:BINARY-$env:TARGET.zip"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: durable-task-language-server-${{ matrix.target }}.*
+          if-no-files-found: error
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes release-assets/*
