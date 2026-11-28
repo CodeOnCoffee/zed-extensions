@@ -1,0 +1,11 @@
+id = "durable-task-lsp"
+name = "Durable Task"
+description = "Navigation between Durable Task operations and their implementations."
+version = "0.1.0"
+schema_version = 1
+authors = ["Nick Baker <codeoncoffee@gmail.com>"]
+repository = "https://github.com/CodeOnCoffee/zed-extensions"
+
+[language_servers.durable-task-language-server]
+name = "Durable Task Language Server"
+languages = ["CSharp", "Go", "Java", "JavaScript", "Python", "TSX", "TypeScript"]
