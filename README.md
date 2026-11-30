@@ -1,6 +1,6 @@
 > [!IMPORTANT]
 > Remove this line to confirm you've reviewed this PR before submitting.
 
-# Zed Extensions
+# Editor Extensions
 
-[Durable Task](extensions/durable-task) connects literal Azure Durable Task names to their implementations in Zed.
+Durable Task connects orchestration and activity calls to their implementations. The [Zed extension](extensions/durable-task) and [VS Code extension](extensions/vscode) use the same [language server](server).

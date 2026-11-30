@@ -2,7 +2,7 @@ name: Release Durable Task
 
 on:
   pull_request:
-    paths: ["server/**", ".github/workflows/durable-task-release.yml"]
+    paths: ["server/**", "extensions/vscode/**", ".github/workflows/durable-task-release.yml"]
   push:
     tags: ["durable-task-v*"]
 
@@ -15,16 +15,17 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl }
-          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl }
-          - { runner: macos-15-intel, target: x86_64-apple-darwin }
-          - { runner: macos-15, target: aarch64-apple-darwin }
-          - { runner: windows-2025, target: x86_64-pc-windows-msvc }
-          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc }
+          - { runner: ubuntu-24.04, target: x86_64-unknown-linux-musl, vsix: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-musl, vsix: linux-arm64 }
+          - { runner: macos-15-intel, target: x86_64-apple-darwin, vsix: darwin-x64 }
+          - { runner: macos-15, target: aarch64-apple-darwin, vsix: darwin-arm64 }
+          - { runner: windows-2025, target: x86_64-pc-windows-msvc, vsix: win32-x64 }
+          - { runner: windows-11-arm, target: aarch64-pc-windows-msvc, vsix: win32-arm64 }
     runs-on: ${{ matrix.runner }}
     env:
       TARGET: ${{ matrix.target }}
       BINARY: durable-task-language-server
+      VSIX_PLATFORM: ${{ matrix.vsix }}
     steps:
       - uses: actions/checkout@v4
       - if: runner.os == 'Linux'
@@ -43,10 +44,27 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: Compress-Archive -LiteralPath "server/target/$env:TARGET/release/$env:BINARY.exe" -DestinationPath "$env:BINARY-$env:TARGET.zip"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Package VS Code extension
+        shell: bash
+        working-directory: extensions/vscode
+        run: |
+          executable="$BINARY"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            executable+=".exe"
+          fi
+          mkdir -p bin
+          cp "../../server/target/$TARGET/release/$executable" "bin/$executable"
+          npm ci
+          npm run package -- --target "$VSIX_PLATFORM" --out "../../durable-task-$VSIX_PLATFORM.vsix"
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.target }}
-          path: durable-task-language-server-${{ matrix.target }}.*
+          path: |
+            durable-task-language-server-${{ matrix.target }}.*
+            durable-task-${{ matrix.vsix }}.vsix
           if-no-files-found: error
 
   publish:
