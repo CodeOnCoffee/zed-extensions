@@ -1,2 +1,5 @@
 target/
 extension.wasm
+extensions/vscode/bin/
+extensions/vscode/node_modules/
+*.vsix

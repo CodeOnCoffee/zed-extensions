@@ -1,0 +1,42 @@
+{
+  "name": "durable-task",
+  "displayName": "Durable Task",
+  "description": "Navigate between Azure Durable Task calls and their implementations.",
+  "version": "0.2.0",
+  "publisher": "codeoncoffee",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/CodeOnCoffee/zed-extensions.git",
+    "directory": "extensions/vscode"
+  },
+  "engines": {
+    "vscode": "^1.85.0"
+  },
+  "categories": ["Programming Languages"],
+  "keywords": ["azure", "durable task", "orchestration"],
+  "main": "./extension.js",
+  "extensionKind": ["workspace"],
+  "capabilities": {
+    "virtualWorkspaces": false
+  },
+  "activationEvents": [
+    "onLanguage:csharp",
+    "onLanguage:go",
+    "onLanguage:java",
+    "onLanguage:javascript",
+    "onLanguage:javascriptreact",
+    "onLanguage:python",
+    "onLanguage:typescript",
+    "onLanguage:typescriptreact"
+  ],
+  "scripts": {
+    "package": "vsce package"
+  },
+  "dependencies": {
+    "vscode-languageclient": "9.0.1"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "4.1.1"
+  }
+}
