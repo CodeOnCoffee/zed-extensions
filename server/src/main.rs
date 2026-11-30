@@ -252,10 +252,10 @@ impl Server {
         let Some(offset) = document.offset_for_position(position) else {
             return Vec::new();
         };
-        let Some(reference) = document.reference_at(offset) else {
+        let Some(name) = self.reference_name_at(document, offset) else {
             return Vec::new();
         };
-        let names = self.expanded_names(vec![reference.name.clone()]);
+        let names = self.expanded_names(vec![name.to_owned()]);
 
         self.documents
             .values()
@@ -287,8 +287,8 @@ impl Server {
 
         let names = if let Some(symbol) = document.symbol_at(offset) {
             symbol.names.clone()
-        } else if let Some(reference) = document.reference_at(offset) {
-            vec![reference.name.clone()]
+        } else if let Some(name) = self.reference_name_at(document, offset) {
+            vec![name.to_owned()]
         } else {
             return Vec::new();
         };
@@ -302,6 +302,10 @@ impl Server {
                     .references
                     .iter()
                     .filter(|reference| names.contains(&reference.name))
+                    .chain(document.python_names.references.iter().filter(|reference| {
+                        self.resolve_python_name(document, &reference.name)
+                            .is_some_and(|name| names.iter().any(|candidate| candidate == name))
+                    }))
                     .map(|reference| Location {
                         uri: document.uri.clone(),
                         range: document.range_for_bytes(&reference.selection),
@@ -323,6 +327,40 @@ impl Server {
         }
 
         locations
+    }
+
+    fn reference_name_at<'a>(&'a self, document: &'a Document, offset: usize) -> Option<&'a str> {
+        if let Some(reference) = document.reference_at(offset) {
+            return Some(&reference.name);
+        }
+        let reference = document
+            .python_names
+            .references
+            .iter()
+            .find(|reference| contains_offset(&reference.selection, offset))?;
+        self.resolve_python_name(document, &reference.name)
+    }
+
+    fn resolve_python_name<'a>(&'a self, document: &'a Document, name: &str) -> Option<&'a str> {
+        if let Some(value) = document.python_names.assignments.get(name) {
+            return value.as_deref();
+        }
+        let (module, exported_name) = document.python_names.imports.get(name)?.as_ref()?;
+        let module_file = format!("/{module}.py");
+        let package_file = format!("/{module}/__init__.py");
+        let mut matching_documents = self.documents.values().filter(|candidate| {
+            candidate.uri.path().ends_with(&module_file)
+                || candidate.uri.path().ends_with(&package_file)
+        });
+        let imported_document = matching_documents.next()?;
+        if matching_documents.next().is_some() {
+            return None;
+        }
+        imported_document
+            .python_names
+            .assignments
+            .get(exported_name)?
+            .as_deref()
     }
 
     fn expanded_names(&self, mut names: Vec<String>) -> Vec<String> {
@@ -357,12 +395,18 @@ struct Document {
     symbols: Vec<Symbol>,
     references: Vec<Reference>,
     registration_aliases: Vec<(String, String)>,
+    python_names: PythonNames,
 }
 
 impl Document {
     fn new(uri: Uri, text: String) -> Self {
         let line_starts = line_starts(&text);
         let (symbols, references, registration_aliases) = analyze(&text);
+        let python_names = if uri.path().ends_with(".py") {
+            PythonNames::parse(&text)
+        } else {
+            PythonNames::default()
+        };
         Self {
             uri,
             text,
@@ -370,6 +414,7 @@ impl Document {
             symbols,
             references,
             registration_aliases,
+            python_names,
         }
     }
 
@@ -438,6 +483,122 @@ struct StringLiteral {
     end: usize,
 }
 
+#[derive(Debug, Default)]
+struct PythonNames {
+    assignments: HashMap<String, Option<String>>,
+    imports: HashMap<String, Option<(String, String)>>,
+    references: Vec<Reference>,
+}
+
+impl PythonNames {
+    fn parse(source: &str) -> Self {
+        static NON_CODE: OnceLock<Regex> = OnceLock::new();
+        static ASSIGNMENT: OnceLock<Regex> = OnceLock::new();
+        static STRING_VALUE: OnceLock<Regex> = OnceLock::new();
+        static IMPORT: OnceLock<Regex> = OnceLock::new();
+        static CALL: OnceLock<Regex> = OnceLock::new();
+        let non_code = NON_CODE.get_or_init(|| {
+            Regex::new(r#"(?s)#[^\r\n]*|"""(?:\\.|[^\\])*?"""|'''(?:\\.|[^\\])*?'''|"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'"#)
+                .expect("Python comment and string regex must be valid")
+        });
+        let assignment = ASSIGNMENT.get_or_init(|| {
+            Regex::new(r"(?m)^([A-Za-z_]\w*)[ \t]*(?::[^=\r\n]+)?=(?:[^=\r\n][^\r\n]*)?\r?$")
+                .expect("Python assignment regex must be valid")
+        });
+        let string_value = STRING_VALUE.get_or_init(|| {
+            Regex::new(r#"^[ \t]*(?:"([^"\\]*)"|'([^'\\]*)')[ \t]*(?:#.*)?\r?$"#)
+                .expect("Python constant value regex must be valid")
+        });
+        let import = IMPORT.get_or_init(|| {
+            Regex::new(
+                r"(?m)^from[ \t]+([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)[ \t]+import[ \t]+([^\r\n]+)",
+            )
+            .expect("Python import regex must be valid")
+        });
+        let call = CALL.get_or_init(|| {
+            Regex::new(r"\b([A-Za-z_]\w*)\s*\.\s*([A-Za-z_]\w*)\s*\(\s*(?:(orchestrator|orchestration_name)\s*=\s*)?([A-Za-z_]\w*)\s*[,)]")
+                .expect("Python Durable Task call regex must be valid")
+        });
+        // Preserve byte offsets so captures can refer back to the original document.
+        let code = non_code.replace_all(source, |captures: &regex::Captures<'_>| {
+            captures[0]
+                .bytes()
+                .map(|byte| if byte == b'\n' { '\n' } else { ' ' })
+                .collect::<String>()
+        });
+        let mut names = Self::default();
+
+        for captures in assignment.captures_iter(&code) {
+            let (Some(statement), Some(name)) = (captures.get(0), captures.get(1)) else {
+                continue;
+            };
+            let Some((_, value)) = source[statement.start()..]
+                .lines()
+                .next()
+                .and_then(|line| line.split_once('='))
+            else {
+                continue;
+            };
+            let value = string_value
+                .captures(value)
+                .and_then(|captures| captures.get(1).or_else(|| captures.get(2)))
+                .map(|value| value.as_str().to_owned());
+            names
+                .assignments
+                .entry(name.as_str().to_owned())
+                .and_modify(|value| *value = None)
+                .or_insert(value);
+        }
+
+        for captures in import.captures_iter(&code) {
+            let (_, [module, imported_names]) = captures.extract();
+            let module = module.replace('.', "/");
+            for item in imported_names.split(',') {
+                let mut parts = item.split_whitespace();
+                let Some(exported_name) = parts.next() else {
+                    continue;
+                };
+                let local_name = match (parts.next(), parts.next(), parts.next()) {
+                    (None, None, None) => exported_name,
+                    (Some("as"), Some(alias), None) => alias,
+                    _ => continue,
+                };
+                names
+                    .imports
+                    .entry(local_name.to_owned())
+                    .and_modify(|binding| *binding = None)
+                    .or_insert_with(|| Some((module.clone(), exported_name.to_owned())));
+            }
+        }
+
+        for captures in call.captures_iter(&code) {
+            let (Some(receiver), Some(method), Some(argument)) =
+                (captures.get(1), captures.get(2), captures.get(4))
+            else {
+                continue;
+            };
+            let method = method.as_str();
+            let is_durable = if method == "schedule" {
+                is_durable_schedule_receiver(receiver.as_str())
+            } else {
+                let method = normalize_method_name(method);
+                symbolic_argument_index(&method) == Some(0) && !is_registration_method(&method)
+            };
+            if is_durable
+                && source[argument.end()..]
+                    .trim_start()
+                    .starts_with([',', ')'])
+            {
+                names.references.push(Reference {
+                    name: argument.as_str().to_owned(),
+                    selection: argument.range(),
+                });
+            }
+        }
+        names
+    }
+}
+
 fn analyze(source: &str) -> (Vec<Symbol>, Vec<Reference>, Vec<(String, String)>) {
     let literals = string_literals(source);
     let mut symbols = declared_symbols(source, &literals);
@@ -445,7 +606,7 @@ fn analyze(source: &str) -> (Vec<Symbol>, Vec<Reference>, Vec<(String, String)>)
     let mut registration_aliases = Vec::new();
 
     for literal in &literals {
-        let Some(context) = durable_reference_context(source, literal.selection.start) else {
+        let Some(context) = durable_reference_context(source, literal) else {
             continue;
         };
         references.push(Reference {
@@ -524,7 +685,7 @@ fn attribute_aliases(source: &str, symbol_start: usize) -> Vec<String> {
     static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
     let attribute = ATTRIBUTE.get_or_init(|| {
         Regex::new(
-            r#"(?i)(?:Function|FunctionName|Orchestration|Activity)\s*\(\s*"([A-Za-z_][A-Za-z0-9_.:-]*)""#,
+            r#"(?im)^[ \t]*(?:\[[ \t]*|@)(?:[A-Za-z_]\w*\.)*(?:Function|FunctionName|Orchestration|Activity)\s*\(\s*"([A-Za-z_][A-Za-z0-9_.:-]*)""#,
         )
         .expect("attribute regex must be valid")
     });
@@ -544,12 +705,17 @@ struct ReferenceContext {
     is_registration: bool,
 }
 
-fn durable_reference_context(source: &str, literal_start: usize) -> Option<ReferenceContext> {
+fn durable_reference_context(source: &str, literal: &StringLiteral) -> Option<ReferenceContext> {
+    static SCHEDULE: OnceLock<Regex> = OnceLock::new();
+    let schedule = SCHEDULE.get_or_init(|| {
+        Regex::new(r"\b([A-Za-z_]\w*)\s*\.\s*schedule\s*$").expect("schedule regex must be valid")
+    });
     static PROPERTY: OnceLock<Regex> = OnceLock::new();
     let property = PROPERTY.get_or_init(|| {
         Regex::new(r"(?i)(?:orchestration_?name|operation_?name)\s*(?:=|:)\s*$")
             .expect("property regex must be valid")
     });
+    let literal_start = literal.selection.start;
     let prefix_start = next_char_boundary(source, literal_start.saturating_sub(120));
     if property.is_match(&source[prefix_start..literal_start]) {
         return Some(ReferenceContext {
@@ -559,12 +725,34 @@ fn durable_reference_context(source: &str, literal_start: usize) -> Option<Refer
 
     let open_parenthesis = enclosing_open_parenthesis(source, literal_start)?;
     let method = method_before_parenthesis(source, open_parenthesis)?;
+    if method == "schedule" {
+        let receiver_start = next_char_boundary(source, open_parenthesis.saturating_sub(160));
+        let argument = source[open_parenthesis + 1..literal_start - 1].trim();
+        let is_name_argument = argument.is_empty()
+            || argument
+                .strip_suffix('=')
+                .is_some_and(|name| name.trim_end() == "orchestrator");
+        let is_durable_receiver = schedule
+            .captures(&source[receiver_start..open_parenthesis])
+            .and_then(|captures| captures.get(1))
+            .is_some_and(|receiver| is_durable_schedule_receiver(receiver.as_str()));
+        return (is_durable_receiver
+            && is_name_argument
+            && source[literal.end..].trim_start().starts_with([',', ')']))
+        .then_some(ReferenceContext {
+            is_registration: false,
+        });
+    }
     let argument_index = argument_index(&source[open_parenthesis + 1..literal_start]);
     let normalized = normalize_method_name(method);
     let expected_argument = symbolic_argument_index(&normalized)?;
     (argument_index == expected_argument).then_some(ReferenceContext {
         is_registration: is_registration_method(&normalized),
     })
+}
+
+fn is_durable_schedule_receiver(receiver: &str) -> bool {
+    matches!(receiver, "context" | "ctx" | "durable_client")
 }
 
 fn symbolic_argument_index(method: &str) -> Option<usize> {
@@ -1007,5 +1195,138 @@ print("RealWorkflow");
         let document = document(&source);
         assert_eq!(document.references.len(), 1);
         assert_eq!(document.references[0].name, "OrderWorkflow");
+    }
+
+    #[test]
+    fn navigates_schedule_literals_to_python_orchestration_triggers() -> Result<()> {
+        let caller_uri: Uri = "file:///workspace/client.py".parse()?;
+        let worker_uri: Uri = "file:///workspace/worker.py".parse()?;
+        let mut server = Server::default();
+        server.upsert(
+            caller_uri.clone(),
+            concat!(
+                "context.schedule(\"ping\", payload=\"ping\")\n",
+                "await durable_client.schedule(orchestrator = \"ping\")\n",
+                "calendar.schedule(\"ping\")\n",
+                "context.schedule(payload=\"ping\")\n",
+                "context.schedule(\"ping\" + suffix)\n",
+            )
+            .into(),
+        );
+        server.upsert(
+            worker_uri.clone(),
+            "@bp.orchestration_trigger(context_name=\"context\")\ndef ping(context):\n    pass\n"
+                .into(),
+        );
+
+        let definitions = server.definitions(&caller_uri, Position::new(0, 19));
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].uri, worker_uri);
+        assert_eq!(definitions[0].range.start, Position::new(1, 4));
+
+        let references = server.references(&worker_uri, Position::new(1, 4), false);
+        assert_eq!(references.len(), 2);
+        assert!(references.iter().all(|location| location.uri == caller_uri));
+        Ok(())
+    }
+
+    #[test]
+    fn navigates_local_and_imported_python_constants() -> Result<()> {
+        let caller_uri: Uri = "file:///workspace/api/scp/client.py".parse()?;
+        let worker_uri: Uri = "file:///workspace/api/scp/worker/blueprint.py".parse()?;
+        let mut server = Server::default();
+        server.upsert(
+            caller_uri.clone(),
+            concat!(
+                "from scp.worker.blueprint import PING_ORCHESTRATOR as PING\n",
+                "LOCAL_PING: str = 'ping' # trigger name\n",
+                "DYNAMIC = compute_name()\n",
+                "REASSIGNED = 'ping'\n",
+                "REASSIGNED = compute_name()\n",
+                "await durable_client.schedule(PING, instance_id=instance_id)\n",
+                "context.schedule(orchestrator=LOCAL_PING)\n",
+                "context.schedule(DYNAMIC)\n",
+                "context.schedule(REASSIGNED)\n",
+                "calendar.schedule(PING)\n",
+                "context.schedule(PING + suffix)\n",
+                "context.schedule(payload=PING)\n",
+                "# context.schedule(PING)\n",
+                "\"\"\"Example:\ncontext.schedule(PING)\n\"\"\"\n",
+            )
+            .into(),
+        );
+        server.upsert(
+            worker_uri.clone(),
+            concat!(
+                "PING_ORCHESTRATOR = \"ping\"\n",
+                "@bp.orchestration_trigger(context_name=\"context\")\n",
+                "def ping(context):\n    pass\n",
+            )
+            .into(),
+        );
+
+        let definitions = server.definitions(&caller_uri, Position::new(5, 30));
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].uri, worker_uri);
+        assert_eq!(definitions[0].range.start, Position::new(2, 4));
+        let references = server.references(&worker_uri, Position::new(2, 4), false);
+        assert_eq!(references.len(), 2);
+        assert_eq!(references[0].range.start.line, 5);
+        assert_eq!(references[1].range.start.line, 6);
+
+        server.upsert(
+            worker_uri,
+            "PING_ORCHESTRATOR = compute_name()\ndef ping(context):\n    pass\n".into(),
+        );
+        assert!(
+            server
+                .definitions(&caller_uri, Position::new(5, 30))
+                .is_empty()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn activity_call_does_not_name_the_following_orchestration() -> Result<()> {
+        let worker_uri: Uri = "file:///workspace/blueprint.py".parse()?;
+        let caller_uri: Uri = "file:///workspace/client.py".parse()?;
+        let mut server = Server::default();
+        server.upsert(
+            worker_uri.clone(),
+            concat!(
+                "PING_ORCHESTRATOR = 'ping_orchestrator'\n",
+                "def ping_orchestration(context):\n",
+                "    result = yield context.call_activity(\"ping_activity\", context.get_input())\n",
+                "    return result\n\n",
+                "@bp.orchestration_trigger(context_name=\"context\")\n",
+                "def ping_orchestrator(context):\n",
+                "    return (yield from ping_orchestration(context))\n\n",
+                "@bp.activity_trigger(input_name=\"payload\")\n",
+                "async def ping_activity(payload):\n",
+                "    pass\n",
+            )
+            .into(),
+        );
+        server.upsert(
+            caller_uri.clone(),
+            "from blueprint import PING_ORCHESTRATOR\nawait durable_client.schedule(PING_ORCHESTRATOR)\n"
+                .into(),
+        );
+
+        let definitions = server.definitions(&worker_uri, Position::new(2, 44));
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].uri, worker_uri);
+        assert_eq!(definitions[0].range.start, Position::new(10, 10));
+
+        let references = server.references(&worker_uri, Position::new(10, 10), false);
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].uri, worker_uri);
+        assert_eq!(references[0].range.start.line, 2);
+
+        let definitions = server.definitions(&caller_uri, Position::new(1, 30));
+        assert_eq!(definitions.len(), 1);
+        assert_eq!(definitions[0].uri, worker_uri);
+        assert_eq!(definitions[0].range.start, Position::new(6, 4));
+        Ok(())
     }
 }
