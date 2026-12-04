@@ -71,6 +71,8 @@ jobs:
     if: github.ref_type == 'tag'
     needs: build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: durable-task-release-${{ github.ref_name }}
     permissions:
       contents: write
     steps:
@@ -81,4 +83,20 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes release-assets/*
+        shell: bash
+        run: |
+          assets=(release-assets/*)
+          if ! release=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json assets); then
+            gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes "${assets[@]}"
+            exit 0
+          fi
+
+          missing_assets=()
+          for asset in "${assets[@]}"; do
+            if ! jq -e --arg name "${asset##*/}" 'any(.assets[]; .name == $name)' <<< "$release" >/dev/null; then
+              missing_assets+=("$asset")
+            fi
+          done
+          if (( ${#missing_assets[@]} > 0 )); then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" "${missing_assets[@]}"
+          fi
